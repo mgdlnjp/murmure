@@ -22,6 +22,9 @@ Aucun compte, aucun serveur, aucune donnée envoyée.
   langues au choix.
 - **Micro toujours prêt** : la dictée démarre dès l'appui, la demi-seconde précédente est gardée.
   Choix du micro, volume d'entrée et normalisation automatique.
+- **Parakeet Ultra** (recommandé, via [FluidAudio](https://github.com/FluidInference/FluidAudio)) :
+  modèle NVIDIA exécuté sur le Neural Engine, texte quasi instantané, ponctuation incluse,
+  25 langues européennes détectées automatiquement. ≈ 630 Mo, téléchargé une fois.
 - **Modèles Whisper** de Base à Large v3 Turbo, téléchargés une fois, exécutés en local.
 - **Collage automatique** avec restauration du presse-papiers.
 - **Historique** local, avec recherche.

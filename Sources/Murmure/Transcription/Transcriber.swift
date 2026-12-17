@@ -7,14 +7,18 @@ struct WhisperModelInfo: Identifiable, Hashable {
     let size: String
     let note: String
 
-    static let recommended = "openai_whisper-large-v3-v20240930_626MB"
+    /// Parakeet: by far the fastest on Apple Silicon, at Whisper Large accuracy.
+    static let recommended = Parakeet.id
 
     static let all: [WhisperModelInfo] = [
+        .init(id: Parakeet.id, name: "Parakeet Ultra", size: L("≈ 630 Mo", "≈ 630 MB"),
+              note: L("Le plus rapide : texte quasi instantané, très précis, 25 langues européennes",
+                      "Fastest: near-instant text, very accurate, 25 European languages")),
         .init(id: "openai_whisper-base", name: "Base", size: L("≈ 140 Mo", "≈ 140 MB"),
               note: L("Ultra rapide, précision correcte", "Ultra fast, decent accuracy")),
         .init(id: "openai_whisper-small", name: "Small", size: L("≈ 480 Mo", "≈ 480 MB"),
               note: L("Bon compromis pour les configurations modestes", "A good balance for modest hardware")),
-        .init(id: recommended, name: L("Large v3 Turbo (compressé)", "Large v3 Turbo (compressed)"), size: L("≈ 630 Mo", "≈ 630 MB"),
+        .init(id: "openai_whisper-large-v3-v20240930_626MB", name: L("Large v3 Turbo (compressé)", "Large v3 Turbo (compressed)"), size: L("≈ 630 Mo", "≈ 630 MB"),
               note: L("Très précis, rapide", "Very accurate, fast")),
         .init(id: "openai_whisper-large-v3-v20240930_turbo", name: "Large v3 Turbo", size: L("≈ 1,6 Go", "≈ 1.6 GB"),
               note: L("Précision maximale", "Maximum accuracy")),
@@ -69,6 +73,7 @@ final class Transcriber: ObservableObject {
     @Published private(set) var customModels: [CustomModel] = []
 
     private var kit: WhisperKit?
+    private var parakeet: ParakeetSession?
     private static let customKey = "customModels"
 
     init() {
@@ -120,10 +125,11 @@ final class Transcriber: ObservableObject {
         return model
     }
 
-    var isReady: Bool { state == .ready && kit != nil }
+    var isReady: Bool { state == .ready && (kit != nil || parakeet != nil) }
 
     /// Where WhisperKit's Hub client stores a given variant.
     func folder(for variant: String) -> URL {
+        if Parakeet.isParakeet(variant) { return Parakeet.directory }
         if let custom = customModels.first(where: { $0.id == variant }) {
             return AppPaths.models.appendingPathComponent(custom.relativePath, isDirectory: true)
         }
@@ -133,6 +139,7 @@ final class Transcriber: ObservableObject {
     }
 
     func isDownloaded(_ variant: String) -> Bool {
+        if Parakeet.isParakeet(variant) { return Parakeet.isDownloaded() }
         let encoder = folder(for: variant).appendingPathComponent("AudioEncoder.mlmodelc")
         return FileManager.default.fileExists(atPath: encoder.path)
     }
@@ -140,8 +147,13 @@ final class Transcriber: ObservableObject {
     func load(_ variant: String) async {
         guard state != .downloading, state != .loading else { return }
         kit = nil
+        await releaseParakeet()
         loadedModel = nil
         progress = 0
+        if Parakeet.isParakeet(variant) {
+            await loadParakeet()
+            return
+        }
         do {
             let folder: URL
             if isDownloaded(variant) {
@@ -176,7 +188,35 @@ final class Transcriber: ObservableObject {
         }
     }
 
+    private func loadParakeet() async {
+        state = Parakeet.isDownloaded() ? .loading : .downloading
+        do {
+            let session = try await Parakeet.load { fraction in
+                Task { @MainActor in
+                    self.progress = fraction
+                    if fraction >= 1, self.state == .downloading { self.state = .loading }
+                }
+            }
+            parakeet = session
+            loadedModel = Parakeet.id
+            state = .ready
+        } catch {
+            state = .failed(error.localizedDescription)
+        }
+    }
+
+    private func releaseParakeet() async {
+        let session = parakeet
+        parakeet = nil
+        await session?.release()
+    }
+
     func delete(_ variant: String) {
+        if Parakeet.isParakeet(variant), parakeet != nil {
+            let session = parakeet
+            parakeet = nil
+            Task { await session?.release() }
+        }
         if loadedModel == variant {
             kit = nil
             loadedModel = nil
@@ -198,6 +238,10 @@ final class Transcriber: ObservableObject {
     ///     Speech is always transcribed in the language it was spoken in, never translated.
     ///   - vocabulary: words to bias the decoder towards (names, jargon).
     func transcribe(_ samples: [Float], languages: [String], vocabulary: String) async throws -> String {
+        // Parakeet detects the language itself and has no prompt: languages/vocabulary don't apply.
+        if let parakeet {
+            return HallucinationFilter.clean(try await parakeet.transcribe(samples))
+        }
         guard let kit else { throw TranscriberError.notReady }
 
         var language: String? = languages.count == 1 ? languages[0] : nil
