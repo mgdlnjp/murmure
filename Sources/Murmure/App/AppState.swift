@@ -142,7 +142,7 @@ final class AppState: ObservableObject {
             .store(in: &cancellables)
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .delay(for: .seconds(2), scheduler: RunLoop.main)
-            .sink { _ in AppState.shared.applyAudioSettings() }
+            .sink { _ in AppState.shared.applyAudioSettings(reopen: true) }
             .store(in: &cancellables)
     }
 
@@ -151,13 +151,15 @@ final class AppState: ObservableObject {
 
     /// Gain + "always ready" microphone. Opening a USB mic can take seconds,
     /// so warm-up happens off the main thread.
-    func applyAudioSettings() {
+    /// - Parameter reopen: close and reopen the warm microphone (after the Mac wakes up,
+    ///   a session can keep "running" without delivering any audio).
+    func applyAudioSettings(reopen: Bool = false) {
         recorder.setGain(1)
         guard !isRecordingOrBusy else { return }
         let recorder = self.recorder
         let uid = preferredDeviceUID
         if keepMicWarm, AudioRecorder.isAuthorized {
-            DispatchQueue.global(qos: .userInitiated).async { try? recorder.warmUp(preferredUID: uid) }
+            DispatchQueue.global(qos: .userInitiated).async { try? recorder.warmUp(preferredUID: uid, force: reopen) }
         } else {
             DispatchQueue.global(qos: .utility).async { recorder.coolDown() }
         }

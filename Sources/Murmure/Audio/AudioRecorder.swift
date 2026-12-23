@@ -34,6 +34,15 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
     private var preRoll: [Float] = []
     private var capturing = false
     private var gain: Float = 1
+    /// Time of the last audio buffer received (0 = none yet since the session opened).
+    private var lastBufferAt: TimeInterval = 0
+    /// When the current session was started.
+    private var sessionStartedAt: TimeInterval = 0
+    private var sessionObservers: [NSObjectProtocol] = []
+
+    /// A warm session that has delivered nothing for this long is considered dead
+    /// (typical after the Mac sleeps or a USB mic reconnects) and is rebuilt.
+    static let staleAfter: TimeInterval = 1.0
 
     /// Name of the device currently opened.
     private(set) var deviceName: String?
@@ -58,7 +67,9 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
     }
 
     /// Opens the device without recording (fills the pre-roll only).
-    func warmUp(preferredUID: String) throws {
+    /// - Parameter force: rebuild the session even if it looks alive (after the Mac wakes up).
+    func warmUp(preferredUID: String, force: Bool = false) throws {
+        if force { closeSession() }
         try openSession(preferredUID: preferredUID)
     }
 
@@ -98,8 +109,8 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
     private func openSession(preferredUID: String) throws {
         control.lock(); defer { control.unlock() }
         let resolved = AudioDevices.resolve(preferredUID: preferredUID)
-        // Already running on the right device: nothing to do.
-        if let session, session.isRunning, sessionDeviceUID == resolved?.uid { return }
+        // Already running on the right device and still delivering audio: nothing to do.
+        if let session, session.isRunning, sessionDeviceUID == resolved?.uid, isDelivering { return }
         closeSession()
 
         // CoreAudio UIDs and AVCaptureDevice unique IDs are the same on macOS.
@@ -128,15 +139,51 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
         session.addOutput(output)
         session.commitConfiguration()
 
-        lock.lock(); preRoll = []; lock.unlock()
+        lock.lock()
+        preRoll = []
+        lastBufferAt = 0
+        sessionStartedAt = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
         self.session = session
         sessionDeviceUID = device.uniqueID
         deviceName = device.localizedName
+        observe(session)
         session.startRunning()
+    }
+
+    /// True while buffers keep arriving (or the session has only just started).
+    private var isDelivering: Bool {
+        lock.lock(); defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastBufferAt > 0 { return now - lastBufferAt < Self.staleAfter }
+        return now - sessionStartedAt < 3   // a USB mic can take a few seconds to wake up
+    }
+
+    /// A session that errors out or gets interrupted is dropped: the next start() reopens it.
+    private func observe(_ session: AVCaptureSession) {
+        let center = NotificationCenter.default
+        let drop: (Notification) -> Void = { [weak self, weak session] _ in
+            guard let self, let session else { return }
+            self.control.lock(); defer { self.control.unlock() }
+            guard self.session === session else { return }
+            self.lock.lock(); let busy = self.capturing; self.lock.unlock()
+            if busy {
+                // Recording in progress: try to restart the same session in place.
+                session.startRunning()
+            } else {
+                self.closeSession()
+            }
+        }
+        sessionObservers = [
+            center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil, using: drop),
+            center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil, using: drop),
+        ]
     }
 
     private func closeSession() {
         control.lock(); defer { control.unlock() }
+        sessionObservers.forEach(NotificationCenter.default.removeObserver)
+        sessionObservers = []
         session?.stopRunning()
         session = nil
         sessionDeviceUID = nil
@@ -165,6 +212,7 @@ final class AudioRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
         guard !chunk.isEmpty else { return }
 
         lock.lock()
+        lastBufferAt = ProcessInfo.processInfo.systemUptime
         let g = gain
         if g != 1 {
             for i in chunk.indices { chunk[i] = Self.softClip(chunk[i] * g) }
