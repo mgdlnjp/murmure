@@ -142,7 +142,10 @@ final class AppState: ObservableObject {
             .store(in: &cancellables)
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .delay(for: .seconds(2), scheduler: RunLoop.main)
-            .sink { _ in AppState.shared.applyAudioSettings(reopen: true) }
+            .sink { _ in
+                AppState.shared.applyAudioSettings(reopen: true)
+                AppState.shared.transcriber.warmUp()
+            }
             .store(in: &cancellables)
     }
 
@@ -266,6 +269,8 @@ final class AppState: ObservableObject {
             flashError(error.localizedDescription)
             return
         }
+        // Bring the model back into memory while the user speaks (slow after sleep or idle).
+        transcriber.warmUp()
         notice = nil
         levels = Array(repeating: 0, count: levels.count)
         recordingStart = Date()

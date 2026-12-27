@@ -76,6 +76,10 @@ final class Transcriber: ObservableObject {
     private var parakeet: ParakeetSession?
     private static let customKey = "customModels"
 
+    /// Last time the model ran (a dictation or a warm-up).
+    private var lastUse = Date()
+    private var warming: Task<Void, Never>?
+
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.customKey),
            let list = try? JSONDecoder().decode([CustomModel].self, from: data) {
@@ -181,6 +185,7 @@ final class Transcriber: ObservableObject {
                 load: true,
                 download: false)
             kit = try await WhisperKit(config)
+            lastUse = Date()
             loadedModel = variant
             state = .ready
         } catch {
@@ -198,6 +203,7 @@ final class Transcriber: ObservableObject {
                 }
             }
             parakeet = session
+            lastUse = Date()
             loadedModel = Parakeet.id
             state = .ready
         } catch {
@@ -232,12 +238,37 @@ final class Transcriber: ObservableObject {
         saveCustom()
     }
 
+    /// When the Mac has been idle or asleep, macOS moves the model's memory to disk, and the
+    /// next transcription waits seconds for it to come back. A silent one-second inference,
+    /// started when recording starts or when the Mac wakes up, brings it back while you speak.
+    func warmUp(ifIdleFor seconds: TimeInterval = 60) {
+        guard isReady, warming == nil, Date().timeIntervalSince(lastUse) > seconds else { return }
+        lastUse = Date()
+        let parakeet = self.parakeet, kit = self.kit
+        warming = Task {
+            let silence = [Float](repeating: 0, count: 16_000)
+            if let parakeet {
+                _ = try? await parakeet.transcribe(silence)
+            } else if let kit {
+                var options = DecodingOptions()
+                options.withoutTimestamps = true
+                _ = try? await kit.transcribe(audioArray: silence, decodeOptions: options)
+            }
+            self.warming = nil
+        }
+    }
+
     /// - Parameters:
     ///   - languages: Whisper language codes the user may speak. Empty = any language
     ///     (Whisper detects it); one = that language; several = detect among them only.
     ///     Speech is always transcribed in the language it was spoken in, never translated.
     ///   - vocabulary: words to bias the decoder towards (names, jargon).
     func transcribe(_ samples: [Float], languages: [String], vocabulary: String) async throws -> String {
+        // A warm-up still running uses the same model: let it finish first (it is what brings
+        // the model back into memory, so the dictation itself then runs at full speed).
+        await warming?.value
+        lastUse = Date()
+        defer { lastUse = Date() }
         // Parakeet detects the language itself and has no prompt: languages/vocabulary don't apply.
         if let parakeet {
             return HallucinationFilter.clean(try await parakeet.transcribe(samples))
